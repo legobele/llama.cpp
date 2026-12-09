@@ -541,6 +541,7 @@ int llama_completion(int argc, char ** argv) {
         embd_inp.push_back(decoder_start_token_id);
     }
 
+    bool cortical_latent_done = false;
     while ((n_remain != 0 && !is_antiprompt) || params.interactive) {
         // predict
         if (!embd.empty()) {
@@ -662,6 +663,39 @@ int llama_completion(int argc, char ** argv) {
 
         embd.clear();
 
+        if ((int) embd_inp.size() <= n_consumed && !is_interacting && !cortical_latent_done && llama_init->cortical_router() != nullptr) {
+            cortical_latent_done = true;
+            const auto * cr = llama_init->cortical_router();
+            const int n_embd_model = llama_model_n_embd(model);
+            if (n_embd_model == (int) cr->hp.hidden_size) {
+                const float * h_exec = llama_get_embeddings_ith(ctx, -1);
+                if (h_exec != nullptr) {
+                    uint32_t lat_steps = 0;
+                    float last_p = 0.0f;
+                    for (uint32_t s = 0; s < cr->hp.max_latent_steps; ++s) {
+                        auto lres = llama_cortical_latent_step(*cr, h_exec, s, 0.045f, 0xA110E001ULL + s);
+                        last_p = lres.p_continue;
+                        if (!lres.should_continue) break;
+                        llama_batch lbatch = llama_batch_init(1, n_embd_model, 1);
+                        lbatch.n_tokens = 1;
+                        std::memcpy(lbatch.embd, lres.z_embed.data(), n_embd_model * sizeof(float));
+                        lbatch.pos[0]      = n_past;
+                        lbatch.n_seq_id[0] = 1;
+                        lbatch.seq_id[0][0]= 0;
+                        lbatch.logits[0]   = 1;
+                        const int rc = llama_decode(ctx, lbatch);
+                        llama_batch_free(lbatch);
+                        if (rc != 0) break;
+                        ++n_past;
+                        ++lat_steps;
+                        h_exec = llama_get_embeddings_ith(ctx, -1);
+                        if (h_exec == nullptr) break;
+                    }
+                    LOG_INF("[Attune-Au1] Autonomous continuous latent thinking complete: steps=%u/%u, last_p=%.4f, profile=%s\n",
+                            lat_steps, cr->hp.max_latent_steps, last_p, cr->hp.profile.c_str());
+                }
+            }
+        }
         if ((int) embd_inp.size() <= n_consumed && !is_interacting) {
 
             const llama_token id = common_sampler_sample(smpl, ctx, -1);

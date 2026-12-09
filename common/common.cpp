@@ -1148,6 +1148,7 @@ struct common_init_result::impl {
     llama_context_ptr context;
 
     std::vector<llama_adapter_lora_ptr> lora;
+    std::unique_ptr<llama_cortical_router, decltype(&llama_cortical_router_free)> cortical_router_ptr{nullptr, &llama_cortical_router_free};
 
     std::vector<common_sampler_ptr> samplers;
     std::vector<llama_sampler_seq_config> samplers_seq_config;
@@ -1428,6 +1429,25 @@ std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
     return pimpl->lora;
 }
 
+llama_cortical_router * common_init_result::cortical_router() {
+    return pimpl->cortical_router_ptr.get();
+}
+
+void common_init_result::load_cortical_router(const std::string & path, const std::string & profile) {
+    pimpl->cortical_router_ptr.reset(llama_cortical_router_load(path.c_str()));
+    if (pimpl->cortical_router_ptr) {
+        llama_cortical_set_profile(pimpl->cortical_router_ptr.get(), profile);
+        if (pimpl->context) { llama_set_embeddings(pimpl->context.get(), true); }
+        COM_INF("[Attune-Au1] Loaded cortical router GGUF v%u: %zu tensors, %llu params, profile=%s, autonomous=%d, n_embd=%d\n",
+                pimpl->cortical_router_ptr->gguf_version,
+                pimpl->cortical_router_ptr->tensors.size(),
+                (unsigned long long) pimpl->cortical_router_ptr->total_params,
+                pimpl->cortical_router_ptr->hp.profile.c_str(),
+                int(pimpl->cortical_router_ptr->hp.autonomous),
+                pimpl->model ? llama_model_n_embd(pimpl->model.get()) : -1);
+    }
+}
+
 // only for warmup and probe decodes, fill zeros as dummy input
 static void common_batch_set_zero_state(common_batch & batch, const llama_model * model, std::vector<float> & zeros) {
     zeros.assign(llama_model_n_embd_out(model), 0.0f);
@@ -1509,6 +1529,9 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
     if (!params.lora_init_without_apply) {
         common_set_adapter_lora(lctx, params.lora_adapters);
+    }
+    if (!params.cortical_router_path.empty()) {
+        res->load_cortical_router(params.cortical_router_path, params.cortical_profile);
     }
 
     if (params.warmup) {

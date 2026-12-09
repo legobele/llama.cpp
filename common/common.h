@@ -7,6 +7,7 @@
 #include "ggml-opt.h"
 #include "ggml.h"
 #include "llama.h"
+#include "llama-cortical.h"
 
 #include <array>
 #include <list>
@@ -563,7 +564,12 @@ struct common_params {
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
-    std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
+    std::vector<common_control_vector_load_info> control_vectors;
+
+    // Attune-Au1 (CorticalQwen4 v2) autonomous cortical & continuous latent-thought router
+    std::string cortical_router_path;
+    std::string cortical_profile = "monotropic_audhd";
+    bool        cortical_autonomous = true; // control vector with user defined scale
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
@@ -1036,6 +1042,9 @@ struct common_init_result {
     void reset_samplers();
 
     std::vector<llama_adapter_lora_ptr> & lora();
+
+    llama_cortical_router * cortical_router();
+    void load_cortical_router(const std::string & path, const std::string & profile);
 
 private:
     struct impl;

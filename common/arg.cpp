@@ -2985,6 +2985,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
     add_opt(common_arg(
+        {"--cortical-router"}, "FNAME",
+        "path to Attune-Au1 CorticalQwen4 v2 router GGUF (enables autonomous depth attention, adaptive looping, top-down re-entry, and continuous latent-space thinking)",
+        [](common_params & params, const std::string & value) {
+            params.cortical_router_path = value;
+            params.cortical_autonomous  = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}));
+    add_opt(common_arg(
+        {"--cortical-profile"}, "PROFILE",
+        "Attune-Au1 cortical profile: monotropic_audhd (default) or standard",
+        [](common_params & params, const std::string & value) {
+            params.cortical_profile = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}));
+    add_opt(common_arg(
         {"--control-vector"}, "FNAME",
         "add a control vector\nnote: use comma-separated values to add multiple control vectors",
         [](common_params & params, const std::string & value) {
