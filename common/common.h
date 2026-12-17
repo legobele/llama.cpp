@@ -675,6 +675,9 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
+    int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
+    int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
 
     // llama-connect params
     bool        server_connect      = false;
@@ -698,6 +701,7 @@ struct common_params {
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
+    bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 
     std::vector<std::string> api_keys;
@@ -738,6 +742,7 @@ struct common_params {
     int models_memory_margin = 0;       // MiB of device memory to keep free when loading models (0 = no memory accounting)
     bool models_autoload = true;        // automatically load models when requested via the router server
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
+    std::string service_sock     = "";  // router: UNIX socket of the service API, empty = disabled
 
     bool log_json = false;
 
@@ -767,16 +772,18 @@ struct common_params {
     int32_t i_pos  = -1;  // position of the passkey in the junk text
 
     // imatrix params
-    int32_t n_out_freq  = 10; // output the imatrix every n_out_freq iterations
-    int32_t n_save_freq =  0; // save the imatrix every n_save_freq iterations
-    int32_t i_chunk     =  0; // start processing from this chunk
-    int8_t  imat_dat    =  0; // whether the legacy imatrix.dat format should be output (gguf <= 0 < dat)
+    int32_t n_out_freq     = 10; // output the imatrix every n_out_freq iterations
+    int32_t n_save_freq    =  0; // save the imatrix every n_save_freq iterations
+    int32_t i_chunk        =  0; // start processing from this chunk
+    int8_t  imat_dat       =  0; // whether the legacy imatrix.dat format should be output (gguf <= 0 < dat)
+    int32_t n_probe_chunks =  2; // chunks the dkl probe scores per tensor
 
     bool process_output         = false; // collect data for the output tensor
     bool compute_ppl            = true;  // whether to compute perplexity
     bool show_statistics        = false; // show imatrix statistics per tensor
     bool activation_statistics  = false; // generate data to calculate activation based statistics
     bool parse_special          = false; // whether to parse special tokens during imatrix tokenization
+    bool dkl_probe              = false; // measure the degrade-one delta-KL of each tensor
 
     // cvector-generator params
     int n_pca_batch = 100;
@@ -1013,11 +1020,13 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_LFM3_D1,       // same as lfm2-d1, non-causal, label codes A..Z then AA, AB..
     COMMON_DECISION_TYPE_LFM3_D1_OMNI,  // same as lfm3-d1
     COMMON_DECISION_TYPE_CLEF_OMNI,     // same as clef, with audio input and no video input
+    COMMON_DECISION_TYPE_NEMOTRON_DECISION, // option logits at the final mask of a bidirectional read
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
 
-// lfm3-d1: max questions packed in one prompt
-#define COMMON_DECISION_LFM3_D1_SET_SIZE 16
+// lfm3-d1: max questions packed in one prompt, and max positions their answers are read at
+#define COMMON_DECISION_LFM3_D1_SET_SIZE    16
+#define COMMON_DECISION_LFM3_D1_MAX_OUTPUTS 256
 
 common_decision_type common_get_decision_type(const struct llama_model * model);
 
@@ -1026,6 +1035,7 @@ struct common_gguf_info {
     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
+    bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
