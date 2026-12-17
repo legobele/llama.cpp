@@ -59,6 +59,11 @@ struct llama_cortical_hparams {
     float       deep_focus_latent_off  = 0.40f;
     float       latent_explore_std  = 0.04f;
 
+    // runtime primitive toggles (all on by default, CLI can disable for A/B)
+    bool enable_depth   = true;
+    bool enable_loop    = true;
+    bool enable_reentry = true;
+
     uint32_t stream_state_dim() const { return hidden_size * num_streams; }
 };
 
@@ -81,6 +86,9 @@ struct llama_cortical_router {
     uint64_t                                                n_kv_loaded  = 0;
     uint64_t                                                total_params = 0;
     std::unordered_map<std::string, llama_cortical_tensor>  tensors;
+
+    // opaque ggml weight state, created lazily on first graph build (src/llama-cortical-graph.h)
+    void * ggml_state = nullptr;
 
     const llama_cortical_tensor & require(const std::string & name) const;
     bool has(const std::string & name) const;

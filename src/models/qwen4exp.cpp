@@ -1,12 +1,16 @@
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-cortical.h"
+#include "llama-cortical-graph.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <cmath>
+#include <functional>
+#include <map>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -512,13 +516,40 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
-    for (int il = 0; il < n_layer; ++il) {
-        const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+    // Attune cortical router (opt-in via --cortical-router): depth attention,
+    // adaptive block looping and top-down re-entry, mirroring
+    // cortical_qwen4/qwen4_35b_wrapper.py. Cache note: loop/re-entry re-runs
+    // write KV/recurrent state for the current ubatch again, so the persisted
+    // state is the last iteration's, unlike the reference's isolated caches.
+    const llama_cortical_router * cort = cparams.cortical_router;
+    const bool cort_on = cort != nullptr;
+    const bool cort_depth   = cort_on && cort->hp.enable_depth;
+    const bool cort_loop    = cort_on && cort->hp.enable_loop && cort->hp.max_block_loops > 1;
+    const bool cort_reentry = cort_on && cort->hp.enable_reentry;
+
+    auto to_flat = [&](ggml_tensor * x) {
+        return ggml_reshape_2d(ctx0, x, n_embd*hc, x->ne[2]);
+    };
+    auto to_hc = [&](ggml_tensor * x) {
+        return ggml_reshape_3d(ctx0, x, n_embd, hc, x->ne[1]);
+    };
+    auto is_in = [](const std::vector<uint32_t> & v, int il) {
+        return std::find(v.begin(), v.end(), (uint32_t) il) != v.end();
+    };
+
+    // one decoder layer; fb is an optional flat [D, nt] top-down feedback delta
+    auto run_layer = [&](int il, ggml_tensor * res_hc, llama_cortical_bank & bank,
+                         ggml_tensor * fb, bool tap, bool encode_anchor) {
+        const bool tap_layer_inp = tap && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
 
         if (tap_layer_inp && !cparams.embeddings_layer_inp_attn) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+
+        if (fb != nullptr) {
+            res_hc = to_hc(ggml_add(ctx0, to_flat(res_hc), fb));
         }
 
         if (hparams.is_ple(il)) {
@@ -547,7 +578,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (!cort_on && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             // everything below is per token, so drop the rows that produce no output
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
             attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
@@ -572,12 +603,106 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         cb(cur, "ffn_out", il);
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
-        // NOTE: no cortical router hook is implemented here. res_hc has the 4-stream
-        // shape [n_embd, hc, n_tokens] a future hook would need, but depth attention,
-        // adaptive looping and top-down re-entry are not called in this graph.
+
+        if (cort_depth && is_in(cort->hp.receiver_layers, il)) {
+            res_hc = to_hc(llama_cortical_graph_attend_back(ctx0, cort, il, to_flat(res_hc), bank));
+            cb(res_hc, "cort_depth", il);
+        }
+        if (cort_depth && encode_anchor && is_in(cort->hp.anchor_layers, il)) {
+            llama_cortical_graph_encode_anchor(ctx0, cort, il, to_flat(res_hc), bank);
+        }
 
         res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);
+        return res_hc;
+    };
+
+    // layer range with optional adaptive looping (pass 0) and feedback (pass 1);
+    // checkpoint, if non-null, captures the residual entering reentry_start_layer
+    std::function<ggml_tensor *(int, int, ggml_tensor *, llama_cortical_bank &,
+            const std::map<uint32_t, ggml_tensor *> *, int, ggml_tensor **)> run_range =
+        [&](int start, int end, ggml_tensor * res_hc, llama_cortical_bank & bank,
+            const std::map<uint32_t, ggml_tensor *> * fb, int pass_idx, ggml_tensor ** checkpoint) {
+        int il = start;
+        while (il <= end) {
+            if (checkpoint != nullptr && cort_reentry && il == (int) cort->hp.reentry_start_layer) {
+                *checkpoint = res_hc;
+            }
+
+            int loop_end = -1;
+            if (cort_loop && pass_idx == 0) {
+                for (size_t b = 0; b < cort->hp.loop_block_starts.size(); ++b) {
+                    if ((int) cort->hp.loop_block_starts[b] == il && (int) cort->hp.loop_block_ends[b] <= end) {
+                        loop_end = (int) cort->hp.loop_block_ends[b];
+                    }
+                }
+            }
+
+            if (loop_end < 0) {
+                ggml_tensor * f = nullptr;
+                if (fb != nullptr) {
+                    auto it = fb->find((uint32_t) il);
+                    if (it != fb->end()) {
+                        f = it->second;
+                    }
+                }
+                res_hc = run_layer(il, res_hc, bank, f, pass_idx == 0, true);
+                ++il;
+                continue;
+            }
+
+            // adaptive loop block [il..loop_end], ACT-style blend (reference:
+            // h_out = h_first + tanh(mix) * surviving * (h_next - h_first))
+            auto run_block = [&](ggml_tensor * h, bool encode_anchor) {
+                for (int bj = il; bj <= loop_end; ++bj) {
+                    h = run_layer(bj, h, bank, nullptr, pass_idx == 0 && encode_anchor, encode_anchor);
+                }
+                return h;
+            };
+
+            ggml_tensor * h_first = run_block(res_hc, true);
+            ggml_tensor * h_cur   = h_first;
+            ggml_tensor * accum   = nullptr;
+            ggml_tensor * surviving = nullptr;
+
+            for (uint32_t k = 0; k + 1 < cort->hp.max_block_loops; ++k) {
+                ggml_tensor * p = llama_cortical_graph_loop_prob(ctx0, cort, il, loop_end, to_flat(h_cur)); // [1, nt]
+                surviving = surviving ? ggml_mul(ctx0, surviving, p) : p;
+
+                ggml_tensor * step = llama_cortical_graph_loop_step(ctx0, cort, il, loop_end, k + 1); // [D, 1]
+                ggml_tensor * h_next = run_block(to_hc(ggml_add(ctx0, to_flat(h_cur), step)), false);
+
+                ggml_tensor * delta = ggml_mul(ctx0,
+                        ggml_sub(ctx0, to_flat(h_next), to_flat(h_first)), surviving);
+                accum = accum ? ggml_add(ctx0, accum, delta) : delta;
+                h_cur = h_next;
+            }
+
+            const float mix = std::tanh(cort->require(
+                    "cortical.looper.loop_mix_scales." + std::to_string(il) + "_" + std::to_string(loop_end)).data_f32[0]);
+            res_hc = to_hc(ggml_add(ctx0, to_flat(h_first), ggml_scale(ctx0, accum, mix)));
+            cb(res_hc, "cort_loop", il);
+            il = loop_end + 1;
+        }
+        return res_hc;
+    };
+
+    llama_cortical_bank bank;
+    ggml_tensor * checkpoint = nullptr;
+    res_hc = run_range(0, n_layer - 1, res_hc, bank, nullptr, 0, &checkpoint);
+
+    if (cort_reentry && checkpoint != nullptr) {
+        std::map<uint32_t, ggml_tensor *> fb;
+        ggml_tensor * g = llama_cortical_graph_reentry(ctx0, cort, to_flat(res_hc), fb); // [1, nt]
+
+        llama_cortical_bank bank2 = bank;
+        ggml_tensor * h_pass2 = run_range((int) cort->hp.reentry_start_layer, n_layer - 1,
+                checkpoint, bank2, &fb, 1, nullptr);
+
+        const float mix = std::tanh(cort->require("cortical.topdown.reentry_mix_scale").data_f32[0]);
+        ggml_tensor * delta = ggml_mul(ctx0, ggml_sub(ctx0, to_flat(h_pass2), to_flat(res_hc)), g);
+        res_hc = to_hc(ggml_add(ctx0, to_flat(res_hc), ggml_scale(ctx0, delta, mix)));
+        cb(res_hc, "cort_reentry", -1);
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer
@@ -585,7 +710,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(res->t_h_nextn, "h_nextn", -1);
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
-    if (crop_after_nextn(inp_out_ids)) {
+    if (crop_after_nextn(inp_out_ids) || (cort_on && inp_out_ids != nullptr)) {
+        // cortical keeps all rows through the last layer; narrow to output rows now.
+        // t_h_nextn above holds all rows; masked-nextn consumers are not supported
+        // together with the cortical router.
         res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
         res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
         res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);

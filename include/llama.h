@@ -1210,6 +1210,12 @@ extern "C" {
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
+    // Attune cortical router (see llama-cortical.h): wire depth attention, adaptive
+    // looping and top-down re-entry into the qwen4exp graph. Non-owning, nullptr disables.
+    // Returns false if the router dims do not match the model.
+    struct llama_cortical_router;
+    LLAMA_API bool llama_set_cortical_router(struct llama_context * ctx, const struct llama_cortical_router * router);
+
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 

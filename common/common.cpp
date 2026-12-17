@@ -1321,7 +1321,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     // 0 is n_batch
     if ((decision_type == COMMON_DECISION_TYPE_LFM3_D1 || decision_type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) && cparams.n_outputs_max != 0) {
-        cparams.n_outputs_max = std::max(cparams.n_outputs_max, (uint32_t) COMMON_DECISION_LFM3_D1_SET_SIZE);
+        cparams.n_outputs_max = std::max(cparams.n_outputs_max, (uint32_t) COMMON_DECISION_LFM3_D1_MAX_OUTPUTS);
     }
 
     if (llama_model_classifier_free_guidance(model)) {
@@ -1436,12 +1436,20 @@ llama_cortical_router * common_init_result::cortical_router() {
     return pimpl->cortical_router_ptr.get();
 }
 
-void common_init_result::load_cortical_router(const std::string & path, const std::string & profile) {
+void common_init_result::load_cortical_router(const std::string & path, const std::string & profile, bool depth, bool loop, bool reentry) {
     pimpl->cortical_router_ptr.reset(llama_cortical_router_load(path.c_str()));
     if (pimpl->cortical_router_ptr) {
         llama_cortical_set_profile(pimpl->cortical_router_ptr.get(), profile);
-        if (pimpl->context) { llama_set_embeddings(pimpl->context.get(), true); }
-        COM_WRN("%s", "[Attune] cortical router is EXPERIMENTAL and partially implemented: depth attention, adaptive looping and top-down re-entry are not wired into the model graph; only llama-completion runs the latent-step loop, llama-server does not\n");
+        pimpl->cortical_router_ptr->hp.enable_depth   = depth;
+        pimpl->cortical_router_ptr->hp.enable_loop    = loop;
+        pimpl->cortical_router_ptr->hp.enable_reentry = reentry;
+        if (pimpl->context) {
+            llama_set_embeddings(pimpl->context.get(), true);
+            if (!llama_set_cortical_router(pimpl->context.get(), pimpl->cortical_router_ptr.get())) {
+                COM_WRN("%s", "[Attune] cortical router dims do not match the model, graph wiring disabled\n");
+            }
+        }
+        COM_WRN("%s", "[Attune] cortical router EXPERIMENTAL: depth attention, adaptive looping and top-down re-entry run in the qwen4exp graph; latent-step loop is llama-completion only\n");
         COM_INF("[Attune-Au1] Loaded cortical router GGUF v%u: %zu tensors, %llu params, profile=%s, autonomous=%d, n_embd=%d\n",
                 pimpl->cortical_router_ptr->gguf_version,
                 pimpl->cortical_router_ptr->tensors.size(),
@@ -1535,7 +1543,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         common_set_adapter_lora(lctx, params.lora_adapters);
     }
     if (!params.cortical_router_path.empty()) {
-        res->load_cortical_router(params.cortical_router_path, params.cortical_profile);
+        res->load_cortical_router(params.cortical_router_path, params.cortical_profile, params.cortical_depth, params.cortical_loop, params.cortical_reentry);
     }
 
     if (params.warmup) {

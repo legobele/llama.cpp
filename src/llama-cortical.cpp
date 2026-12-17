@@ -1,4 +1,5 @@
 #include "llama-cortical.h"
+#include "llama-cortical-graph.h"
 
 #include <algorithm>
 #include <cmath>
@@ -263,6 +264,7 @@ llama_cortical_router * llama_cortical_router_load(const char * gguf_path) {
 }
 
 void llama_cortical_router_free(llama_cortical_router * router) {
+    llama_cortical_ggml_free(router);
     delete router;
 }
 
@@ -488,4 +490,253 @@ void llama_cortical_latent_blend(
     for (uint32_t i = 0; i < d_h; ++i) {
         h_out_2048[i] = h_exec_0[i] + mix * accum_delta[i];
     }
+}
+
+// ---------------------------------------------------------------------------
+// ggml graph wiring (see llama-cortical-graph.h). Math mirrors the PyTorch
+// reference in cortical_qwen4/cortical_modules.py and the CPU functions above.
+// ---------------------------------------------------------------------------
+
+#include "ggml-backend.h"
+
+#include <mutex>
+
+namespace {
+
+ggml_tensor * cort_w(llama_cortical_ggml_state * st, const std::string & name) {
+    auto it = st->w.find(name);
+    if (it == st->w.end()) {
+        throw std::runtime_error("Missing cortical ggml tensor: " + name);
+    }
+    return it->second;
+}
+
+// RMSNorm over ne0 with learned weight, eps 1e-6 (reference RMSNorm)
+ggml_tensor * cort_rms(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * w) {
+    return ggml_mul(ctx0, ggml_rms_norm(ctx0, x, 1e-6f), w);
+}
+
+float cort_scalar(const llama_cortical_router * r, const std::string & name) {
+    return r->require(name).data_f32[0];
+}
+
+} // namespace
+
+llama_cortical_ggml_state * llama_cortical_ggml_ensure(const llama_cortical_router * router) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    auto * r = const_cast<llama_cortical_router *>(router);
+    if (r->ggml_state) {
+        return static_cast<llama_cortical_ggml_state *>(r->ggml_state);
+    }
+
+    auto * st = new llama_cortical_ggml_state();
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ r->tensors.size() * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    st->ctx = ggml_init(params);
+    if (!st->ctx) {
+        delete st;
+        throw std::runtime_error("cortical: failed to create ggml context");
+    }
+
+    for (const auto & kv : r->tensors) {
+        const auto & t = kv.second;
+        int64_t ne[4] = { 1, 1, 1, 1 };
+        for (size_t i = 0; i < t.ne.size() && i < 4; ++i) {
+            ne[i] = (int64_t) t.ne[i];
+        }
+        // matrices as F16 (halves the 440MB F32 upload), vectors stay F32
+        const ggml_type type = t.ne.size() >= 2 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        ggml_tensor * gt = ggml_new_tensor(st->ctx, type, (int) std::max<size_t>(t.ne.size(), 1), ne);
+        ggml_set_name(gt, t.name.c_str());
+        st->w[t.name] = gt;
+    }
+
+    // prefer a GPU device (Metal on the Mac), fall back to CPU
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
+    if (!dev) {
+        ggml_free(st->ctx);
+        delete st;
+        throw std::runtime_error("cortical: no ggml backend device");
+    }
+    st->buf = ggml_backend_alloc_ctx_tensors_from_buft(st->ctx, ggml_backend_dev_buffer_type(dev));
+    if (!st->buf) {
+        ggml_free(st->ctx);
+        delete st;
+        throw std::runtime_error("cortical: failed to allocate weight buffer");
+    }
+
+    std::vector<ggml_fp16_t> tmp;
+    for (const auto & kv : r->tensors) {
+        const auto & t  = kv.second;
+        ggml_tensor * gt = st->w[t.name];
+        if (gt->type == GGML_TYPE_F16) {
+            tmp.resize(t.data_f32.size());
+            for (size_t i = 0; i < t.data_f32.size(); ++i) {
+                tmp[i] = ggml_fp32_to_fp16(t.data_f32[i]);
+            }
+            ggml_backend_tensor_set(gt, tmp.data(), 0, tmp.size() * sizeof(ggml_fp16_t));
+        } else {
+            ggml_backend_tensor_set(gt, t.data_f32.data(), 0, t.data_f32.size() * sizeof(float));
+        }
+    }
+
+    r->ggml_state = st;
+    return st;
+}
+
+void llama_cortical_ggml_free(llama_cortical_router * router) {
+    if (!router || !router->ggml_state) {
+        return;
+    }
+    auto * st = static_cast<llama_cortical_ggml_state *>(router->ggml_state);
+    if (st->buf) {
+        ggml_backend_buffer_free(st->buf);
+    }
+    if (st->ctx) {
+        ggml_free(st->ctx);
+    }
+    delete st;
+    router->ggml_state = nullptr;
+}
+
+void llama_cortical_graph_encode_anchor(
+        ggml_context * ctx0, const llama_cortical_router * router, uint32_t il,
+        ggml_tensor * h, llama_cortical_bank & bank) {
+    auto * st = llama_cortical_ggml_ensure(router);
+    const int64_t d  = router->hp.depth_bottleneck_dim;
+    const int64_t nt = h->ne[1];
+    const std::string l = std::to_string(il);
+
+    ggml_tensor * hn = cort_rms(ctx0, h, cort_w(st, "cortical.depth_attn.anchor_norms." + l + ".weight"));
+    ggml_tensor * kv = ggml_mul_mat(ctx0, cort_w(st, "cortical.depth_attn.anchor_kv." + l + ".weight"), hn); // [2d, nt]
+    ggml_tensor * k  = ggml_view_2d(ctx0, kv, d, nt, kv->nb[1], 0);
+    ggml_tensor * v  = ggml_view_2d(ctx0, kv, d, nt, kv->nb[1], ggml_row_size(kv->type, d));
+    bank[il] = { ggml_cont(ctx0, k), ggml_cont(ctx0, v) };
+}
+
+ggml_tensor * llama_cortical_graph_attend_back(
+        ggml_context * ctx0, const llama_cortical_router * router, uint32_t il,
+        ggml_tensor * h, const llama_cortical_bank & bank) {
+    std::vector<uint32_t> elig;
+    for (uint32_t a : router->hp.anchor_layers) {
+        if (a < il && bank.count(a)) {
+            elig.push_back(a);
+        }
+    }
+    if (elig.empty()) {
+        return h;
+    }
+
+    auto * st = llama_cortical_ggml_ensure(router);
+    const int64_t d  = router->hp.depth_bottleneck_dim;
+    const int64_t H  = router->hp.depth_num_heads;
+    const int64_t hd = d / H;
+    const int64_t nt = h->ne[1];
+    const int64_t M  = (int64_t) elig.size();
+    const std::string l = std::to_string(il);
+
+    ggml_tensor * hn = cort_rms(ctx0, h, cort_w(st, "cortical.depth_attn.recv_norms." + l + ".weight"));
+    ggml_tensor * q  = ggml_mul_mat(ctx0, cort_w(st, "cortical.depth_attn.recv_q." + l + ".weight"), hn); // [d, nt]
+    q = ggml_reshape_3d(ctx0, q, hd, H, nt);
+
+    // logits [M, H, nt]: per-anchor head-wise dot, scaled, plus layer-pair bias
+    ggml_tensor * logits = nullptr;
+    for (int64_t m = 0; m < M; ++m) {
+        ggml_tensor * k = ggml_reshape_3d(ctx0, bank.at(elig[m]).first, hd, H, nt);
+        ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, q, k)); // [1, H, nt]
+        s = ggml_scale(ctx0, s, 1.0f / std::sqrt((float) hd));
+        logits = logits ? ggml_concat(ctx0, logits, s, 0) : s;
+    }
+    ggml_tensor * bias = cort_w(st, "cortical.depth_attn.recv_biases." + l); // ne [M, H]
+    bias = ggml_reshape_3d(ctx0, ggml_cast(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, bias, M, H, bias->nb[1], 0)), GGML_TYPE_F32), M, H, 1);
+    logits = ggml_add(ctx0, logits, bias);
+    logits = ggml_scale(ctx0, logits, 1.0f / std::max(0.25f, router->hp.depth_temp));
+    if (router->hp.early_anchor_boost != 0.0f) {
+        // boost early (PLE) anchors: constant row vector over M
+        bool any = !elig.empty() && elig[0] <= router->hp.ple_layer_idx;
+        if (any) {
+            // early anchors are the first rows (anchor_layers is sorted)
+            int64_t n_early = 0;
+            while (n_early < M && elig[n_early] <= router->hp.ple_layer_idx) {
+                ++n_early;
+            }
+            ggml_tensor * head = ggml_view_3d(ctx0, logits, n_early, H, nt, logits->nb[1], logits->nb[2], 0);
+            head = ggml_scale_bias(ctx0, head, 1.0f, router->hp.early_anchor_boost);
+            if (n_early < M) {
+                ggml_tensor * tail = ggml_view_3d(ctx0, logits, M - n_early, H, nt,
+                        logits->nb[1], logits->nb[2], ggml_row_size(logits->type, n_early));
+                logits = ggml_concat(ctx0, ggml_cont(ctx0, head), ggml_cont(ctx0, tail), 0);
+            } else {
+                logits = ggml_cont(ctx0, head);
+            }
+        }
+    }
+    ggml_tensor * probs = ggml_soft_max(ctx0, logits); // over M (ne0)
+
+    ggml_tensor * ctx = nullptr;
+    for (int64_t m = 0; m < M; ++m) {
+        ggml_tensor * v = ggml_reshape_3d(ctx0, bank.at(elig[m]).second, hd, H, nt);
+        ggml_tensor * p = ggml_view_3d(ctx0, probs, 1, H, nt, probs->nb[1], probs->nb[2],
+                ggml_row_size(probs->type, 1) * m);
+        ggml_tensor * term = ggml_mul(ctx0, v, p);
+        ctx = ctx ? ggml_add(ctx0, ctx, term) : term;
+    }
+    ctx = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ctx), d, nt);
+
+    ggml_tensor * delta = ggml_mul_mat(ctx0, cort_w(st, "cortical.depth_attn.recv_out." + l + ".weight"), ctx);
+    const float g = std::tanh(cort_scalar(router, "cortical.depth_attn.recv_gates." + l));
+    return ggml_add(ctx0, h, ggml_scale(ctx0, delta, g));
+}
+
+ggml_tensor * llama_cortical_graph_loop_prob(
+        ggml_context * ctx0, const llama_cortical_router * router,
+        uint32_t block_start, uint32_t block_end, ggml_tensor * h) {
+    auto * st = llama_cortical_ggml_ensure(router);
+    const std::string bk = std::to_string(block_start) + "_" + std::to_string(block_end);
+    ggml_tensor * hn  = cort_rms(ctx0, h, cort_w(st, "cortical.looper.controllers." + bk + ".0.weight"));
+    ggml_tensor * hid = ggml_silu(ctx0, ggml_mul_mat(ctx0, cort_w(st, "cortical.looper.controllers." + bk + ".1.weight"), hn));
+    ggml_tensor * logit = ggml_mul_mat(ctx0, cort_w(st, "cortical.looper.controllers." + bk + ".3.weight"), hid); // [1, nt]
+    const float bias = cort_scalar(router, "cortical.looper.controllers." + bk + ".3.bias");
+    logit = ggml_scale_bias(ctx0, logit, 1.0f, bias + router->hp.deep_focus_loop_offset);
+    return ggml_sigmoid(ctx0, logit);
+}
+
+ggml_tensor * llama_cortical_graph_loop_step(
+        ggml_context * ctx0, const llama_cortical_router * router,
+        uint32_t block_start, uint32_t block_end, uint32_t iter) {
+    auto * st = llama_cortical_ggml_ensure(router);
+    const std::string bk = std::to_string(block_start) + "_" + std::to_string(block_end);
+    ggml_tensor * embeds = cort_w(st, "cortical.looper.step_embeds." + bk); // ne [dc, max_loops]
+    const int64_t dc = embeds->ne[0];
+    const int64_t col = std::min<int64_t>(iter, embeds->ne[1] - 1);
+    ggml_tensor * e = ggml_view_2d(ctx0, embeds, dc, 1, embeds->nb[1], embeds->nb[1] * col);
+    return ggml_mul_mat(ctx0, cort_w(st, "cortical.looper.loop_in_projs." + bk + ".weight"), ggml_cast(ctx0, ggml_cont(ctx0, e), GGML_TYPE_F32)); // [D, 1]
+}
+
+ggml_tensor * llama_cortical_graph_reentry(
+        ggml_context * ctx0, const llama_cortical_router * router, ggml_tensor * h,
+        std::map<uint32_t, ggml_tensor *> & fb) {
+    auto * st = llama_cortical_ggml_ensure(router);
+    ggml_tensor * hn = cort_rms(ctx0, h, cort_w(st, "cortical.topdown.exec_norm.weight"));
+    ggml_tensor * z  = ggml_silu(ctx0, ggml_mul_mat(ctx0, cort_w(st, "cortical.topdown.exec_down.weight"), hn));
+    ggml_tensor * logit = ggml_mul_mat(ctx0, cort_w(st, "cortical.topdown.reentry_gate_proj.weight"), z);
+    logit = ggml_scale_bias(ctx0, logit, 1.0f, cort_scalar(router, "cortical.topdown.reentry_gate_proj.bias"));
+    ggml_tensor * g = ggml_sigmoid(ctx0, logit); // [1, nt]
+
+    fb.clear();
+    for (uint32_t tgt : router->hp.reentry_targets) {
+        ggml_tensor * up = ggml_mul_mat(ctx0,
+                cort_w(st, "cortical.topdown.target_up." + std::to_string(tgt) + ".weight"), z);
+        fb[tgt] = ggml_mul(ctx0, up, g);
+    }
+    return g;
 }

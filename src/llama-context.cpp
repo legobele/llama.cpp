@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-cortical.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -1657,6 +1658,25 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     if (cparams.embeddings_layer_inp_dev) {
         layer_inp_dev_alloc();
     }
+}
+
+bool llama_context::set_cortical_router(const llama_cortical_router * router) {
+    if (router != nullptr) {
+        if (model.arch != LLM_ARCH_QWEN4EXP ||
+                router->hp.hidden_size != model.hparams.n_embd ||
+                router->hp.num_streams != model.hparams.dsv4_hc_mult ||
+                router->hp.num_hidden_layers != model.hparams.n_layer()) {
+            LLAMA_LOG_ERROR("%s: cortical router dims (hidden=%u streams=%u layers=%u) do not match model (n_embd=%u hc=%u layers=%u)\n",
+                    __func__, router->hp.hidden_size, router->hp.num_streams, router->hp.num_hidden_layers,
+                    model.hparams.n_embd, model.hparams.dsv4_hc_mult, model.hparams.n_layer());
+            return false;
+        }
+    }
+    if (cparams.cortical_router != router) {
+        sched_need_reserve = true;
+    }
+    cparams.cortical_router = router;
+    return true;
 }
 
 bool llama_context::set_embeddings_layer_inp_attn(bool value) {
@@ -5121,6 +5141,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+bool llama_set_cortical_router(llama_context * ctx, const llama_cortical_router * router) {
+    return ctx->set_cortical_router(router);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
