@@ -58,8 +58,8 @@ int main(int argc, char ** argv) {
     const float p_reentry_std = llama_cortical_topdown_reentry_gate(*r, h39.data());
     const auto  lat_std       = llama_cortical_latent_step(*r, hexec.data(), 0, 0.045f);
 
-    // 2. Test monotropic_audhd native profile shifts
-    llama_cortical_set_profile(r, "monotropic_audhd");
+    // 2. Test deep_focus native profile shifts
+    llama_cortical_set_profile(r, "deep_focus");
     std::vector<float> h3_aud = h3;
     std::vector<float> w_aud;
     llama_cortical_depth_attend_back(*r, 3, bank, h3_aud.data(), &w_aud);
@@ -69,11 +69,11 @@ int main(int argc, char ** argv) {
     std::printf("[C++ standard]         L3<-L0/L1=(%.5f, %.5f) | loop28_31=%.5f | reentry=%.5f | lat_p=%.5f | z_rms=%.6f\n",
                 w_std[0], w_std[1], p_loop_std, p_reentry_std, lat_std.p_continue,
                 [&]() { double s = 0; for (float v : lat_std.z_embed) s += v*v; return std::sqrt(s / d_h); }());
-    std::printf("[C++ monotropic_audhd] L3<-L0/L1=(%.5f, %.5f) | loop28_31=%.5f | lat_p=%.5f\n",
+    std::printf("[C++ deep_focus] L3<-L0/L1=(%.5f, %.5f) | loop28_31=%.5f | lat_p=%.5f\n",
                 w_aud[0], w_aud[1], p_loop_aud, lat_aud.p_continue);
 
     if (!(p_loop_aud > p_loop_std && lat_aud.p_continue > lat_std.p_continue)) {
-        std::fprintf(stderr, "ERROR: monotropic_audhd profile did not increase hyperfocus gates!\n");
+        std::fprintf(stderr, "ERROR: deep_focus profile did not increase deep_focus gates!\n");
         return 3;
     }
 

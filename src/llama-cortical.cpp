@@ -147,18 +147,18 @@ bool llama_cortical_set_profile(llama_cortical_router * router, const std::strin
         router->hp.profile                = "standard";
         router->hp.depth_temp             = 1.0f;
         router->hp.early_anchor_boost     = 0.0f;
-        router->hp.hyperfocus_loop_offset = 0.0f;
-        router->hp.hyperfocus_latent_off  = 0.0f;
-        router->hp.divergent_explore_std  = 0.0f;
+        router->hp.deep_focus_loop_offset = 0.0f;
+        router->hp.deep_focus_latent_off  = 0.0f;
+        router->hp.latent_explore_std  = 0.0f;
         return true;
     }
-    if (profile == "monotropic_audhd") {
-        router->hp.profile                = "monotropic_audhd";
+    if (profile == "deep_focus" || profile == "deep_focus") {
+        router->hp.profile                = "deep_focus";
         router->hp.depth_temp             = 0.65f;
         router->hp.early_anchor_boost     = 0.35f;
-        router->hp.hyperfocus_loop_offset = 0.35f;
-        router->hp.hyperfocus_latent_off  = 0.40f;
-        router->hp.divergent_explore_std  = 0.04f;
+        router->hp.deep_focus_loop_offset = 0.35f;
+        router->hp.deep_focus_latent_off  = 0.40f;
+        router->hp.latent_explore_std  = 0.04f;
         return true;
     }
     return false;
@@ -215,9 +215,9 @@ llama_cortical_router * llama_cortical_router_load(const char * gguf_path) {
         else if (key == "cortical.profile" && kt == GGUF_T_STRING)                r->hp.profile = read_gguf_str(f);
         else if (key == "cortical.depth_temp" && kt == GGUF_T_FLOAT32)            r->hp.depth_temp = read_pod<float>(f);
         else if (key == "cortical.early_anchor_boost" && kt == GGUF_T_FLOAT32)    r->hp.early_anchor_boost = read_pod<float>(f);
-        else if (key == "cortical.hyperfocus_loop_offset" && kt == GGUF_T_FLOAT32) r->hp.hyperfocus_loop_offset = read_pod<float>(f);
-        else if (key == "cortical.hyperfocus_latent_offset" && kt == GGUF_T_FLOAT32) r->hp.hyperfocus_latent_off = read_pod<float>(f);
-        else if (key == "cortical.divergent_explore_std" && kt == GGUF_T_FLOAT32) r->hp.divergent_explore_std = read_pod<float>(f);
+        else if (key == "cortical.deep_focus_loop_offset" && kt == GGUF_T_FLOAT32) r->hp.deep_focus_loop_offset = read_pod<float>(f);
+        else if (key == "cortical.deep_focus_latent_offset" && kt == GGUF_T_FLOAT32) r->hp.deep_focus_latent_off = read_pod<float>(f);
+        else if (key == "cortical.latent_explore_std" && kt == GGUF_T_FLOAT32) r->hp.latent_explore_std = read_pod<float>(f);
         else skip_gguf_scalar(f, kt);
     }
 
@@ -379,7 +379,7 @@ float llama_cortical_loop_continue_prob(
     for (float & v : hid) v = silu(v);
     float logit = 0.0f;
     matvec(l2, hid.data(), &logit, b2.data_f32.data());
-    return sigmoid(logit + router.hp.hyperfocus_loop_offset);
+    return sigmoid(logit + router.hp.deep_focus_loop_offset);
 }
 
 float llama_cortical_topdown_reentry_gate(
@@ -435,7 +435,7 @@ llama_cortical_latent_result llama_cortical_latent_step(
     for (float & v : h_mid) v = silu(v);
     float halt_logit = 0.0f;
     matvec(h3, h_mid.data(), &halt_logit, b3.data_f32.data());
-    const float p_cont = sigmoid(halt_logit + router.hp.hyperfocus_latent_off);
+    const float p_cont = sigmoid(halt_logit + router.hp.deep_focus_latent_off);
 
     llama_cortical_latent_result res;
     res.p_continue      = p_cont;
@@ -470,9 +470,9 @@ llama_cortical_latent_result llama_cortical_latent_step(
     for (uint32_t i = 0; i < d_h; ++i) res.z_embed[i] *= scale;
 
     // Optional intermediate associative exploration (never applied on final continuous step)
-    if (router.hp.divergent_explore_std > 0.0f && step_idx + 1 < router.hp.max_latent_steps) {
+    if (router.hp.latent_explore_std > 0.0f && step_idx + 1 < router.hp.max_latent_steps) {
         std::mt19937_64 rng(rng_seed ? rng_seed : (0xA110E001ULL + step_idx));
-        std::normal_distribution<float> nd(0.0f, router.hp.divergent_explore_std * target_embed_rms);
+        std::normal_distribution<float> nd(0.0f, router.hp.latent_explore_std * target_embed_rms);
         for (uint32_t i = 0; i < d_h; ++i) res.z_embed[i] += nd(rng);
     }
     return res;

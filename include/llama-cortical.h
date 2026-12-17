@@ -51,13 +51,13 @@ struct llama_cortical_hparams {
     uint32_t latent_bottleneck_dim  = 256;
     float    latent_halt_threshold  = 0.25f;
 
-    // Runtime cognitive profile dynamics (loaded from GGUF defaults; Attune-Au1 defaults to monotropic_audhd)
-    std::string profile                = "monotropic_audhd";
+    // Runtime cortical routing dynamics (default: deep_focus)
+    std::string profile                = "deep_focus";
     float       depth_temp             = 0.65f;
     float       early_anchor_boost     = 0.35f;
-    float       hyperfocus_loop_offset = 0.35f;
-    float       hyperfocus_latent_off  = 0.40f;
-    float       divergent_explore_std  = 0.04f;
+    float       deep_focus_loop_offset = 0.35f;
+    float       deep_focus_latent_off  = 0.40f;
+    float       latent_explore_std  = 0.04f;
 
     uint32_t stream_state_dim() const { return hidden_size * num_streams; }
 };
@@ -90,7 +90,7 @@ struct llama_cortical_router {
 llama_cortical_router * llama_cortical_router_load(const char * gguf_path);
 void                    llama_cortical_router_free(llama_cortical_router * router);
 
-// Switch runtime dynamics: "monotropic_audhd" (Attune-Au1 native default) or "standard"
+// Switch runtime routing dynamics: "deep_focus" (default) or "standard"
 bool llama_cortical_set_profile(llama_cortical_router * router, const std::string & profile);
 
 // Primitive 1: Vertical Cross-Layer Depth Attention (single-position / autoregressive decode path)
