@@ -152,8 +152,8 @@ bool llama_cortical_set_profile(llama_cortical_router * router, const std::strin
         router->hp.divergent_explore_std  = 0.0f;
         return true;
     }
-    if (profile == "monotropic_audhd") {
-        router->hp.profile                = "monotropic_audhd";
+    if (profile == "deep_focus" || profile == "deep_focus") {
+        router->hp.profile                = "deep_focus";
         router->hp.depth_temp             = 0.65f;
         router->hp.early_anchor_boost     = 0.35f;
         router->hp.hyperfocus_loop_offset = 0.35f;

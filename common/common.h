@@ -568,7 +568,7 @@ struct common_params {
 
     // Attune-Au1 (CorticalQwen4 v2) autonomous cortical & continuous latent-thought router
     std::string cortical_router_path;
-    std::string cortical_profile = "monotropic_audhd";
+    std::string cortical_profile = "deep_focus";
     bool        cortical_autonomous = true; // control vector with user defined scale
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO

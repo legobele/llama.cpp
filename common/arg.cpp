@@ -2994,7 +2994,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_COMMON}));
     add_opt(common_arg(
         {"--cortical-profile"}, "PROFILE",
-        "Attune-Au1 cortical profile: monotropic_audhd (default) or standard",
+        "Attune cortical routing profile: deep_focus (default) or standard",
         [](common_params & params, const std::string & value) {
             params.cortical_profile = value;
         }
