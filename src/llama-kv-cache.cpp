@@ -6,6 +6,9 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <atomic>
+static std::atomic<bool> g_duplex_cross_stream{false};
+void llama_set_duplex_cross_stream(bool enable) { g_duplex_cross_stream.store(enable, std::memory_order_relaxed); }
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -1818,13 +1821,15 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 // cell of the column, negative for padding
                 const int32_t j = rows ? rows[c] : (int32_t) c;
+                bool cross_from_s0 = false;
 
                 if (j < 0 || cells.is_empty(j)) {
                     goto skip;
                 }
 
-                // mask the token if not the same sequence
-                if (!cells.seq_has(j, seq_id)) {
+                cross_from_s0 = (seq_id == 1 && g_duplex_cross_stream.load(std::memory_order_relaxed) && cells.seq_has(j, 0));
+                // mask the token if not the same sequence (unless non-causal cross-stream seq1->seq0 is active)
+                if (!cells.seq_has(j, seq_id) && !cross_from_s0) {
                     goto skip;
                 }
 
@@ -1839,7 +1844,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     }
                 }
 
-                if (causal) {
+                if (causal && !cross_from_s0) {
                     // mask future tokens
                     if (p0 > p1) {
                         goto skip;

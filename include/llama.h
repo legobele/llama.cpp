@@ -1134,6 +1134,9 @@ extern "C" {
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
 
+    // Enable/disable non-causal cross-stream attention (seq 1 attends non-causally to seq 0 live prefill)
+    LLAMA_API void llama_set_duplex_cross_stream(bool enable);
+
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 

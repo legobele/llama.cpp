@@ -195,7 +195,7 @@ int main(int argc, char ** argv) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     auto cparams = llama_context_default_params();
-    cparams.n_ctx = cfg.n_ctx;
+    cparams.n_ctx = (cfg.mode == "dual-stream") ? (cfg.n_ctx * 2) : cfg.n_ctx;
     cparams.n_batch = std::min<uint32_t>(cfg.n_batch, cfg.n_ctx);
     cparams.n_ubatch = std::min<uint32_t>(cfg.n_ubatch, cparams.n_batch);
     cparams.n_seq_max = (cfg.mode == "dual-stream") ? 2 : 1;
@@ -208,6 +208,7 @@ int main(int argc, char ** argv) {
 
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) { std::fprintf(stderr, "[llama-duplex] Failed to init context\n"); return 1; }
+    llama_set_duplex_cross_stream(cfg.mode == "dual-stream");
 
     llama_adapter_lora * lora = nullptr;
     if (!cfg.lora_path.empty() && cfg.lora_path != "none") {
@@ -241,7 +242,9 @@ int main(int argc, char ** argv) {
             ? "You are a full-duplex streaming assistant." : cfg.system_prompt;
         std::string s0_full = "<|im_start|>system\n" + sys + "<|im_end|>\n<|im_start|>user\n" + cfg.prompt + "\n\n" + cfg.final_question + "<|im_end|>\n<|im_start|>assistant\n";
         std::string boot = cfg.live_bootstrap.empty()
-            ? ("<|im_start|>system\n" + sys + "<|im_end|>\n<|im_start|>user\nAcknowledge briefly in 1-2 short sentences that you are ingesting the incoming stream live and note the main objective: " + cfg.final_question + "<|im_end|>\n<|im_start|>assistant\n")
+            ? ("<|im_start|>system\n" + sys + "<|im_end|>\n<|im_start|>user\nObjective: " + cfg.final_question +
+               "\nYou are reading the live prefilling stream in parallel via non-causal cross-stream attention. "
+               "Report key findings/bugs immediately as they arrive.<|im_end|>\n<|im_start|>assistant\n")
             : cfg.live_bootstrap;
 
         auto toks0 = tokenize_str(vocab, s0_full, true, true);
@@ -249,7 +252,15 @@ int main(int argc, char ** argv) {
         prefill_toks_total = (int32_t)toks0.size();
 
         int32_t pos0 = 0, pos1 = 0;
-        // Bootstrap seq 1 (tiny ~35-token seed so seq 1 is immediately ready to emit tokens while seq 0 prefills!)
+        // Pre-seed first chunk of seq 0 BEFORE seq 1 bootstrap so seq 1's very first output token already attends non-causally to seq 0!
+        size_t seed0 = std::min<size_t>(cfg.prefill_chunk, toks0.size());
+        std::vector<llama_token> first_slice(toks0.begin(), toks0.begin() + seed0);
+        if (!decode_single_seq(ctx, 0, first_slice, pos0, cparams.n_batch, seed0 == toks0.size())) {
+            std::fprintf(stderr, "[llama-duplex] seq0 initial chunk failed\n"); return 1;
+        }
+        prefill_toks_done = (int32_t)seed0;
+
+        // Bootstrap seq 1 (attends non-causally to seq 0's live KV cache!)
         if (!decode_single_seq(ctx, 1, toks1, pos1, cparams.n_batch, true)) {
             std::fprintf(stderr, "[llama-duplex] seq1 bootstrap decode failed\n"); return 1;
         }
@@ -259,12 +270,12 @@ int main(int argc, char ** argv) {
         llama_sampler_accept(smpl1, next_tok1);
         bool seq1_active = !llama_vocab_is_eog(vocab, next_tok1);
 
-        std::printf("[DUPLEX_DUAL_STREAM_LIVE_OUT] ");
+        std::printf("[DUPLEX_DUAL_STREAM_LIVE_OUT | non_causal_cross_stream=true] ");
         std::fflush(stdout);
 
         if (seq1_active) {
             ttft_ms = ms_since_start();
-            first_out_prefill_pct = 0.0;
+            first_out_prefill_pct = 100.0 * prefill_toks_done / std::max(1, prefill_toks_total);
             std::string piece = token_to_piece(vocab, next_tok1);
             std::fwrite(piece.data(), 1, piece.size(), stdout);
             std::fflush(stdout);
@@ -272,7 +283,7 @@ int main(int argc, char ** argv) {
         }
 
         // CONCURRENT LOOP: Pack seq 0's prefill chunk AND seq 1's live decode token into ONE llama_decode() batch!
-        size_t off0 = 0;
+        size_t off0 = seed0;
         while (off0 < toks0.size()) {
             int32_t c0 = (int32_t)std::min<size_t>(cfg.prefill_chunk, toks0.size() - off0);
             bool run_s1 = seq1_active && (concurrent_out_toks < cfg.dual_out_max);
@@ -328,10 +339,10 @@ int main(int argc, char ** argv) {
         std::fflush(stdout);
 
         llama_sampler * smpl0 = build_sampler(cfg);
-        int32_t last_c0 = (int32_t)((toks0.size() - 1) % cfg.prefill_chunk) + 1;
-        llama_token tok0 = llama_sampler_sample(smpl0, ctx, last_c0 - 1);
-        llama_sampler_accept(smpl0, tok0);
         llama_memory_seq_rm(llama_get_memory(ctx), 1, -1, -1);
+        llama_set_duplex_cross_stream(false);
+        llama_token tok0 = llama_sampler_sample(smpl0, ctx, (toks0.size() > seed0) ? (int32_t)((toks0.size() - seed0 - 1) % cfg.prefill_chunk) : 0);
+        llama_sampler_accept(smpl0, tok0);
 
         for (int32_t g = 0; g < cfg.max_tokens && !llama_vocab_is_eog(vocab, tok0); ++g) {
             std::string piece = token_to_piece(vocab, tok0);
