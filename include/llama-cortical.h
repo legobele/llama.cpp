@@ -55,9 +55,9 @@ struct llama_cortical_hparams {
     std::string profile                = "deep_focus";
     float       depth_temp             = 0.65f;
     float       early_anchor_boost     = 0.35f;
-    float       hyperfocus_loop_offset = 0.35f;
-    float       hyperfocus_latent_off  = 0.40f;
-    float       divergent_explore_std  = 0.04f;
+    float       deep_focus_loop_offset = 0.35f;
+    float       deep_focus_latent_off  = 0.40f;
+    float       latent_explore_std  = 0.04f;
 
     uint32_t stream_state_dim() const { return hidden_size * num_streams; }
 };
