@@ -2709,12 +2709,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         // extract token embeddings
                         GGML_ASSERT(embd.data != nullptr);
                         const uint32_t n_embd_out = hparams.n_embd_out();
+                        // the graph can produce a narrower embedding than n_embd_out (qwen4exp hc streams)
+                        const uint32_t n_row = std::min<uint32_t>(n_embd_out, (uint32_t) t_embd->ne[0]);
                         float * embd_out = embd.data + n_outputs_prev*n_embd_out;
 
                         if (n_outputs) {
                             GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                             GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                            std::fill(embd_out, embd_out + n_outputs*n_embd_out, 0.0f);
+                            for (uint32_t i = 0; i < n_outputs; ++i) {
+                                ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out + i*n_embd_out, i*n_row*sizeof(float), n_row*sizeof(float));
+                            }
                         }
                     } break;
                 case LLAMA_POOLING_TYPE_MEAN:

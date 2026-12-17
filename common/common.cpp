@@ -1321,7 +1321,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     // 0 is n_batch
     if ((decision_type == COMMON_DECISION_TYPE_LFM3_D1 || decision_type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) && cparams.n_outputs_max != 0) {
-        cparams.n_outputs_max = std::max(cparams.n_outputs_max, (uint32_t) COMMON_DECISION_LFM3_D1_MAX_OUTPUTS);
+        cparams.n_outputs_max = std::max(cparams.n_outputs_max, (uint32_t) COMMON_DECISION_LFM3_D1_SET_SIZE);
     }
 
     if (llama_model_classifier_free_guidance(model)) {
@@ -1441,6 +1441,7 @@ void common_init_result::load_cortical_router(const std::string & path, const st
     if (pimpl->cortical_router_ptr) {
         llama_cortical_set_profile(pimpl->cortical_router_ptr.get(), profile);
         if (pimpl->context) { llama_set_embeddings(pimpl->context.get(), true); }
+        COM_WRN("%s", "[Attune] cortical router is EXPERIMENTAL and partially implemented: depth attention, adaptive looping and top-down re-entry are not wired into the model graph; only llama-completion runs the latent-step loop, llama-server does not\n");
         COM_INF("[Attune-Au1] Loaded cortical router GGUF v%u: %zu tensors, %llu params, profile=%s, autonomous=%d, n_embd=%d\n",
                 pimpl->cortical_router_ptr->gguf_version,
                 pimpl->cortical_router_ptr->tensors.size(),

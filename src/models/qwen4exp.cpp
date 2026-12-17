@@ -572,8 +572,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         cb(cur, "ffn_out", il);
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
-        // Attune-Au1 cortical router hook point: res_hc has exact 4-stream shape [n_embd, hc, n_tokens]
-        // (8192-d per token) matching llama_cortical_depth_encode_anchor / attend_back & loop gates.
+        // NOTE: no cortical router hook is implemented here. res_hc has the 4-stream
+        // shape [n_embd, hc, n_tokens] a future hook would need, but depth attention,
+        // adaptive looping and top-down re-entry are not called in this graph.
 
         res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);

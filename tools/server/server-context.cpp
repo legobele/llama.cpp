@@ -56,8 +56,10 @@ static common_speculative_output_limits server_output_limits(const common_params
         }
     }
 
-    if (params.embedding ||
+    if (params.embedding || !params.cortical_router_path.empty() ||
             (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
+        // cortical router load flips the context into embeddings mode (common.cpp),
+        // so speculative output limits must follow the embeddings path
         return { params.n_batch, 1 };
     }
 

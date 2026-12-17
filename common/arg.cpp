@@ -2986,7 +2986,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
     add_opt(common_arg(
         {"--cortical-router"}, "FNAME",
-        "path to Attune-Au1 CorticalQwen4 v2 router GGUF (enables autonomous depth attention, adaptive looping, top-down re-entry, and continuous latent-space thinking)",
+        "path to Attune-Au1 CorticalQwen4 v2 router GGUF (EXPERIMENTAL, partially implemented: only the llama-completion latent-step loop is wired; depth attention, adaptive looping and top-down re-entry are NOT called in the model graph, and llama-server does not run the latent loop)",
         [](common_params & params, const std::string & value) {
             params.cortical_router_path = value;
             params.cortical_autonomous  = true;
